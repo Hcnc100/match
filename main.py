@@ -8,7 +8,6 @@ import logging
 import tempfile
 import os
 import uuid
-from pathlib import Path
 from zipfile import BadZipFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -87,10 +86,6 @@ app = FastAPI(
     redoc_url=None,
 )
 
-
-@app.get("/nomina", include_in_schema=False)
-def interfaz_nomina():
-    return FileResponse(Path(__file__).parent / "app" / "static" / "nomina.html", media_type="text/html")
 
 allowed_origins = csv_env(
     "ALLOWED_ORIGINS",
