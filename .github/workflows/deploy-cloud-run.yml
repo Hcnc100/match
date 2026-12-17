@@ -84,7 +84,7 @@ jobs:
             --concurrency=20
             --timeout=3600
           env_vars: |-
-            ALLOWED_ORIGINS=https://web.conciliacion.ricardopajarocoatl.com
+            ALLOWED_ORIGINS=https://conciliacion.ricardopajarocoatl.com,https://web.conciliacion.ricardopajarocoatl.com
             ALLOWED_HOSTS=api.conciliacion.ricardopajarocoatl.com
             RATE_LIMIT_REQUESTS=10
             RATE_LIMIT_WINDOW_SECONDS=900

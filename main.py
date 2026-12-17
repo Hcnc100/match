@@ -89,7 +89,7 @@ app = FastAPI(
 
 allowed_origins = csv_env(
     "ALLOWED_ORIGINS",
-    "https://web.conciliacion.ricardopajarocoatl.com,http://localhost:4200",
+    "https://conciliacion.ricardopajarocoatl.com,https://web.conciliacion.ricardopajarocoatl.com,http://localhost:4200",
 )
 allowed_hosts = csv_env(
     "ALLOWED_HOSTS",
