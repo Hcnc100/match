@@ -8,13 +8,17 @@ import logging
 import tempfile
 import os
 import uuid
+from pathlib import Path
 from zipfile import BadZipFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from app.core.security import SlidingWindowRateLimiter, client_ip, csv_env
 from app.services.conciliador import procesar_conciliacion
 from app.services.job_manager import JobCapacityExceeded, job_manager
+from app.services.comparacion_nomina import comparar_nomina
+from app.services.resultados_nomina import resultados_nomina
 
 
 logging.basicConfig(
@@ -83,6 +87,11 @@ app = FastAPI(
     redoc_url=None,
 )
 
+
+@app.get("/nomina", include_in_schema=False)
+def interfaz_nomina():
+    return FileResponse(Path(__file__).parent / "app" / "static" / "nomina.html", media_type="text/html")
+
 allowed_origins = csv_env(
     "ALLOWED_ORIGINS",
     "https://web.conciliacion.ricardopajarocoatl.com,http://localhost:4200",
@@ -110,7 +119,7 @@ rate_limiter = SlidingWindowRateLimiter(
 
 @app.middleware("http")
 async def limitar_creacion_de_conciliaciones(request, call_next):
-    if request.method == "POST" and request.url.path in ("/conciliar", "/conciliaciones"):
+    if request.method == "POST" and request.url.path in ("/conciliar", "/conciliaciones", "/comparacion-nomina"):
         allowed, retry_after = rate_limiter.check(client_ip(request))
         if not allowed:
             return JSONResponse(
@@ -119,6 +128,88 @@ async def limitar_creacion_de_conciliaciones(request, call_next):
                 headers={"Retry-After": str(retry_after)},
             )
     return await call_next(request)
+
+
+@app.post("/comparacion-nomina", summary="Comparar un PDF de nómina con un Excel")
+async def comparar_nomina_endpoint(
+    pdf: UploadFile = File(...),
+    excel: UploadFile = File(...),
+    hoja_nombre: str | None = Form(None),
+    hoja_numero: int | None = Form(None),
+    columnas: str | None = Form(None),
+    columnas_excel: str | None = Form(None),
+    columnas_pdf: str | None = Form(None),
+):
+    tmp = tempfile.mkdtemp(prefix="nomina-")
+    try:
+        if hoja_nombre is not None and hoja_numero is not None:
+            raise HTTPException(422, "Indica el nombre o el número de hoja, no ambos.")
+        if columnas and columnas_excel:
+            raise HTTPException(422, 'Envía columnas_excel o columnas, no ambos.')
+        def leer_mapa(valor, nombre):
+            if valor is None:
+                return None
+            try:
+                resultado = json.loads(valor)
+            except (ValueError, TypeError) as error:
+                raise HTTPException(422, f"{nombre} debe ser un objeto JSON válido.") from error
+            if not isinstance(resultado, dict):
+                raise HTTPException(422, f"{nombre} debe ser un objeto JSON.")
+            return resultado
+        mapa = leer_mapa(columnas_excel if columnas_excel is not None else columnas, 'columnas_excel')
+        mapa_pdf = leer_mapa(columnas_pdf, 'columnas_pdf')
+        if not (pdf.filename or '').lower().endswith('.pdf'):
+            raise HTTPException(400, "El archivo de nómina debe ser un PDF.")
+        pdf_path, excel_path = os.path.join(tmp, 'nomina.pdf'), os.path.join(tmp, 'entrada.xlsx')
+        salida = os.path.join(tmp, 'comparacion_nomina.xlsx')
+        salida_pdf = os.path.join(tmp, 'nomina_extraida_pdf.xlsx')
+        await guardar_upload(excel, excel_path, 'Archivo Excel')
+        total = 0
+        firma = b''
+        with open(pdf_path, 'wb') as archivo:
+            while bloque := await pdf.read(1024 * 1024):
+                if total == 0:
+                    firma = bloque[:5]
+                total += len(bloque)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, 'El PDF supera el límite de 50 MB.')
+                archivo.write(bloque)
+        if firma != b'%PDF-':
+            raise HTTPException(400, 'El archivo PDF no es válido.')
+        await run_in_threadpool(comparar_nomina, pdf_path, excel_path, salida,
+                                hoja_nombre if hoja_nombre is not None else hoja_numero, mapa, salida_pdf, mapa_pdf)
+        os.remove(pdf_path)
+        os.remove(excel_path)
+        identificador, expira = resultados_nomina.registrar(tmp)
+        return JSONResponse({
+            'id': identificador,
+            'expira_en': expira,
+            'archivos': {
+                'comparacion': {'nombre': 'comparacion_nomina.xlsx', 'url': f'/comparacion-nomina/{identificador}/archivos/comparacion'},
+                'pdf_convertido': {'nombre': 'nomina_extraida_pdf.xlsx', 'url': f'/comparacion-nomina/{identificador}/archivos/pdf'},
+            },
+        }, headers={'Cache-Control': 'no-store'})
+    except HTTPException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    except (ValueError, KeyError, BadZipFile) as error:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise HTTPException(422, str(error).strip("'")) from error
+    except Exception as error:
+        shutil.rmtree(tmp, ignore_errors=True)
+        referencia = uuid.uuid4().hex[:8]
+        logger.exception('Error en comparación de nómina. referencia=%s', referencia)
+        raise HTTPException(500, f'No se pudo procesar la nómina. Referencia: {referencia}.') from error
+
+
+@app.get('/comparacion-nomina/{identificador}/archivos/{tipo}')
+def descargar_resultado_nomina(identificador: str, tipo: str):
+    ruta = resultados_nomina.obtener(identificador, tipo)
+    if ruta is None:
+        raise HTTPException(404, 'Archivo no encontrado o resultado vencido.')
+    return FileResponse(ruta, filename=os.path.basename(ruta),
+                        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                        headers={'Cache-Control': 'no-store'})
 
 
 @app.post("/conciliar")

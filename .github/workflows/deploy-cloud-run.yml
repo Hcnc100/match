@@ -4,11 +4,18 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '.github/scripts/**'
+      - '.github/workflows/deploy-cloud-run.yml'
+      - '.github/workflows/rollback-retained.yml'
+      - '.github/workflows/sync-retention.yml'
+      - '.github/workflows/retention-guard.yml'
   workflow_dispatch:
 
 concurrency:
   group: deploy-cloud-run-production
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -29,6 +36,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Test image retention safeguards
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_*retention*.py'
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
@@ -41,6 +51,8 @@ jobs:
 
       - name: Authenticate Docker to Artifact Registry
         run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+      - name: Gate deployment on native image retention
+        run: python3 .github/scripts/retention_guard.py --project demos-341014 --service conciliador-api
 
       - name: Build and push container image
         env:
@@ -52,6 +64,9 @@ jobs:
             .
           docker push "${IMAGE_URI}:${GITHUB_SHA}"
           docker push "${IMAGE_URI}:latest"
+
+      - name: Capture active image before deployment
+        run: python3 .github/scripts/artifact_retention.py capture --project "$PROJECT_ID" --region "$REGION" --service "$CLOUD_RUN_SERVICE" --state "$RUNNER_TEMP/retention.json"
 
       - name: Deploy to Cloud Run
         id: deploy
@@ -79,3 +94,8 @@ jobs:
 
       - name: Verify deployment
         run: curl --fail --silent --show-error "https://api.conciliacion.ricardopajarocoatl.com/health"
+
+      - name: Protect active and previous image
+        run: python3 .github/scripts/artifact_retention.py sync --project "$PROJECT_ID" --region "$REGION" --service "$CLOUD_RUN_SERVICE" --state "$RUNNER_TEMP/retention.json"
+      - name: Verify retention after successful release
+        run: python3 .github/scripts/retention_guard.py --project demos-341014 --service conciliador-api
